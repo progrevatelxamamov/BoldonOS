@@ -5,8 +5,8 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 vfs = (root / 'kernel/src/fs/vfs.c').read_text()
-resolver = vfs[vfs.index('static vfs_node_t *vfs_resolve_path_options('):
-               vfs.index('int vfs_check_access(', vfs.index('static vfs_node_t *vfs_resolve_path_options('))]
+resolver = vfs[vfs.index('static bool compose_backing_path('):
+               vfs.index('int vfs_check_access(', vfs.index('static bool compose_backing_path('))]
 code = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -26,18 +26,32 @@ struct vfs_node {
     vfs_node_ops_t *ops;
     const char *path, *target;
 };
-typedef struct { vfs_node_t *root; } vfs_mount_t;
+typedef struct { vfs_node_t *root; bool dead; } vfs_mount_t;
 static vfs_node_t nodes[32];
 static unsigned count;
 static vfs_mount_t cmount, dmount;
-static vfs_mount_t *drives[26];
+static bool mount_route(const char *path, vfs_mount_t **mount,
+                        char *source, size_t cap, uint32_t *prefix_len) {
+    if (mount) *mount = NULL;
+    if (source && cap) source[0] = 0;
+    if (prefix_len) *prefix_len = 0;
+    if (!path || path[0] != '/') return false;
+    if (strncmp(path, "/dev", 4) == 0 && (path[4] == '/' || !path[4])) {
+        if (mount) *mount = &dmount;
+        if (prefix_len) *prefix_len = 4;
+    } else {
+        if (mount) *mount = &cmount;
+        if (prefix_len) *prefix_len = 1;
+    }
+    return true;
+}
 typedef struct { bool is_kernel_process; uint32_t fsuid, fsgid; } process_t;
 static process_t caller;
 static bool deny_usr;
 static process_t *get_current_process(void) { return &caller; }
 static int vfs_check_access(vfs_node_t *node, uint32_t uid, uint32_t gid, int perms) {
     (void)uid; (void)gid; (void)perms;
-    return deny_usr && !strcmp(node->path, "C:/usr") ? -1 : 0;
+    return deny_usr && !strcmp(node->path, "/usr") ? -1 : 0;
 }
 static void malloc_free(void *p) { free(p); }
 static vfs_node_t *lookup(vfs_node_t *dir, const char *name) {
@@ -64,39 +78,37 @@ static vfs_node_t *add(const char *path, vfs_node_type_t type, const char *targe
     return &nodes[count++];
 }
 static char *normalize_path(const char *raw) {
-    char *norm = malloc(512);
+    if (!raw) return NULL;
+    size_t n = strlen(raw);
+    char *norm = malloc(n + 2);
     assert(norm);
-    const char *drive = !strncmp(raw,"/dev",4) && (raw[4]=='/' || !raw[4]) ? "D:" : "C:";
-    if (raw[0] == '/') {
-        strcpy(norm, drive);
-        strcat(norm, drive[0]=='D' ? raw+4 : raw);
-    } else strcpy(norm, raw);
+    if (raw[0] == '/') strcpy(norm, raw);
+    else { norm[0] = '/'; memcpy(norm + 1, raw, n + 1); }
     return norm;
 }
 ''' + resolver + r'''
 int main(void) {
-    cmount.root = add("C:", VFS_TYPE_DIR, NULL);
-    dmount.root = add("D:", VFS_TYPE_DIR, NULL);
-    drives['C'-'A'] = &cmount; drives['D'-'A'] = &dmount;
-    add("C:/bin", VFS_TYPE_SYMLINK, "usr/bin");
-    add("C:/usr", VFS_TYPE_DIR, NULL);
-    add("C:/usr/bin", VFS_TYPE_DIR, NULL);
-    vfs_node_t *shlink = add("C:/usr/bin/sh", VFS_TYPE_SYMLINK, "bash");
-    vfs_node_t *bash = add("C:/usr/bin/bash", VFS_TYPE_FILE, NULL);
-    add("C:/lib64", VFS_TYPE_SYMLINK, "usr/lib");
-    add("C:/usr/lib", VFS_TYPE_DIR, NULL);
-    vfs_node_t *ld = add("C:/usr/lib/ld-linux-x86-64.so.2", VFS_TYPE_FILE, NULL);
-    add("C:/usr/lib/ld.so", VFS_TYPE_SYMLINK, "/lib64/ld-linux-x86-64.so.2");
-    add("C:/etc", VFS_TYPE_DIR, NULL);
-    add("C:/etc/shell", VFS_TYPE_SYMLINK, "../usr/bin/bash");
-    add("C:/loop-a", VFS_TYPE_SYMLINK, "/loop-b");
-    add("C:/loop-b", VFS_TYPE_SYMLINK, "/loop-a");
-    vfs_node_t *devnull = add("D:/null", VFS_TYPE_FILE, NULL);
-    add("C:/devlink", VFS_TYPE_SYMLINK, "/dev/null");
+    cmount.root = add("/", VFS_TYPE_DIR, NULL);
+    dmount.root = add("/dev", VFS_TYPE_DIR, NULL);
+    add("/bin", VFS_TYPE_SYMLINK, "usr/bin");
+    add("/usr", VFS_TYPE_DIR, NULL);
+    add("/usr/bin", VFS_TYPE_DIR, NULL);
+    vfs_node_t *shlink = add("/usr/bin/sh", VFS_TYPE_SYMLINK, "bash");
+    vfs_node_t *bash = add("/usr/bin/bash", VFS_TYPE_FILE, NULL);
+    add("/lib64", VFS_TYPE_SYMLINK, "usr/lib");
+    add("/usr/lib", VFS_TYPE_DIR, NULL);
+    vfs_node_t *ld = add("/usr/lib/ld-linux-x86-64.so.2", VFS_TYPE_FILE, NULL);
+    add("/usr/lib/ld.so", VFS_TYPE_SYMLINK, "/lib64/ld-linux-x86-64.so.2");
+    add("/etc", VFS_TYPE_DIR, NULL);
+    add("/etc/shell", VFS_TYPE_SYMLINK, "../usr/bin/bash");
+    add("/loop-a", VFS_TYPE_SYMLINK, "/loop-b");
+    add("/loop-b", VFS_TYPE_SYMLINK, "/loop-a");
+    vfs_node_t *devnull = add("/dev/null", VFS_TYPE_FILE, NULL);
+    add("/devlink", VFS_TYPE_SYMLINK, "/dev/null");
     assert(vfs_resolve_path("/bin/sh") == bash);
     assert(vfs_resolve_path_nofollow("/bin/sh") == shlink);
     assert(vfs_resolve_path_nofollow("/usr/bin/bash") == bash);
-    assert(vfs_resolve_path("C:/bin/sh") == bash);
+    assert(vfs_resolve_path("C:/bin/sh") == NULL);
     assert(vfs_resolve_path("/etc/shell") == bash);
     assert(vfs_resolve_path("/bin/../../lib64/ld-linux-x86-64.so.2") == ld);
     assert(vfs_resolve_path("/usr/lib/ld.so") == ld);

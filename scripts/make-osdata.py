@@ -96,6 +96,9 @@ def main():
     etc_dir = os.path.join(args.out, "etc")
     os.makedirs(bin_dir, exist_ok=True)
     os.makedirs(etc_dir, exist_ok=True)
+    # POSIX mount targets for automatically discovered data volumes. The
+    # kernel mounts secondary filesystems below /mnt/volumes/<device>-<lba>.
+    os.makedirs(os.path.join(args.out, "mnt", "volumes"), exist_ok=True)
 
     target = os.path.join(bin_dir, "busybox")
     source = find_busybox(args.busybox)

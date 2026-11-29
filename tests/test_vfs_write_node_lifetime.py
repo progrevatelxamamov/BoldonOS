@@ -10,12 +10,13 @@ code = r'''
 #include <errno.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #define VFS_O_WRITE 2
 #define IN_MODIFY 2
 typedef struct vfs_node vfs_node_t;
 typedef struct vfs_file vfs_file_t;
 typedef struct { int (*write)(vfs_file_t *, const void *, uint64_t); } vfs_file_ops_t;
-struct vfs_node { vfs_file_ops_t *file_ops; };
+struct vfs_node { vfs_file_ops_t *file_ops; bool dead; };
 struct vfs_file { vfs_node_t *node; unsigned flags; };
 static int drop_mode, writes, events;
 static vfs_file_t *active;

@@ -671,9 +671,9 @@ static bool partition_is_boot(struct partition *p) {
     return false;
 }
 
-/* C: is the OS root, not the EFI partition selected by boot_serial and not
-   the first filesystem on an internal drive. main.img names its GPT ext4
-   partition BOLDON_ROOT. Never use an arbitrary FAT32/ESP or ext4 as root. */
+/* The OS root is not the EFI partition selected by boot_serial and not the
+   first filesystem on an internal drive. main.img names its GPT ext4 partition
+   BOLDON_ROOT. Never use an arbitrary FAT32/ESP or ext4 as root. */
 static bool partition_is_root(const struct partition *part, const char *fs) {
     return part && fs && strcmp(fs, "ext4") == 0 &&
            strcmp(part->label, "BOLDON_ROOT") == 0;
@@ -685,8 +685,7 @@ void mount_all_partitions(void) {
     fat32_vfs_init();
     ext4_vfs_init();
 
-    char next_letter = 'E';
-    bool c_mounted = false;
+    bool root_mounted = false;
     int boot_cand_idx = -1;
 
     typedef struct {
@@ -768,7 +767,7 @@ void mount_all_partitions(void) {
                 cands[cand_count].part = p;
                 cands[cand_count].is_root = partition_is_root(p, fst);
                 if (partition_is_boot(p))
-                    console_print_string("[ROOT] boot_serial identifies boot partition, not C:\n");
+                    console_print_string("[ROOT] boot_serial is diagnostic only; root is selected by BOLDON_ROOT label\n");
                 cands[cand_count].fs_type = fst;
                 cand_count++;
             }
@@ -781,17 +780,16 @@ void mount_all_partitions(void) {
     snprintf(cand_str, sizeof(cand_str), "[DEBUG] Total valid candidates found: %d\n", cand_count);
     console_print_string(cand_str);
 
-    /* An early scan may only see the NVMe ESP; leave C: free for the USB root
+    /* An early scan may only see the NVMe ESP; keep / free for a root volume
        that can appear later through hotplug. A failed ext4 mount is retryable. */
     console_print_string("[ROOT] searching for ext4 BOLDON_ROOT...\n");
     for (int i = 0; i < cand_count; i++) {
         if (!cands[i].is_root) continue;
-        int res = vfs_mount_fs("ext4", cands[i].dev, 'C', (void *)cands[i].lba);
+        int res = vfs_mount_fs_at("ext4", cands[i].dev, "/", (void *)cands[i].lba);
         if (res == 0) {
-            vfs_set_boot_drive('C');
-            c_mounted = true;
+            root_mounted = true;
             boot_cand_idx = i;
-            console_print_string("[ROOT] C: mounted from ");
+            console_print_string("[ROOT] / mounted from ");
             console_print_string(cands[i].dev);
             console_print_string(" (ext4 BOLDON_ROOT)\n");
             break;
@@ -802,34 +800,33 @@ void mount_all_partitions(void) {
         console_print_num((uint64_t)(-res));
         console_print_string("\n");
     }
-    if (!c_mounted)
-        console_print_string("[ROOT] BOLDON_ROOT not available yet; C: unmounted\n");
+    if (!root_mounted)
+        console_print_string("[ROOT] BOLDON_ROOT not available yet; / is unmounted\n");
 
-    // Этап 4: Монтируем всё остальное как D:, E: и т.д.
-    console_print_string("[DEBUG] Phase 4: Mounting secondary partitions...\n");
+    console_print_string("[DEBUG] Phase 4: Mounting secondary partitions under /mnt/volumes...\n");
+    if (root_mounted) {
+        (void)vfs_mkdir("/mnt", 0755);
+        (void)vfs_mkdir("/mnt/volumes", 0755);
+    }
     for (int i = 0; i < cand_count; i++) {
-        if (i == boot_cand_idx || (!c_mounted && cands[i].is_root)) continue;
-
-        if (next_letter > 'Z') {
-            console_print_string("[DEBUG] Out of drive letters (Z reached)!\n");
-            break;
-        }
-
-        char mount_log[128];
-        snprintf(mount_log, sizeof(mount_log), "[DEBUG] Mounting secondary %s (%s) to %c:\n", cands[i].dev, cands[i].fs_type, next_letter);
+        if (i == boot_cand_idx || (!root_mounted && cands[i].is_root)) continue;
+        char target[128], mount_log[192];
+        snprintf(target, sizeof(target), "/mnt/volumes/%s-%llu", cands[i].dev,
+                 (unsigned long long)cands[i].lba);
+        (void)vfs_mkdir(target, 0755);
+        snprintf(mount_log, sizeof(mount_log), "[DEBUG] Mounting %s (%s) at %s\n",
+                 cands[i].dev, cands[i].fs_type, target);
         console_print_string(mount_log);
-
-        if (vfs_mount_fs(cands[i].fs_type, cands[i].dev, next_letter, (void *)cands[i].lba) == 0) {
+        if (vfs_mount_fs_at(cands[i].fs_type, cands[i].dev, target,
+                            (void *)cands[i].lba) == 0)
             console_print_string("[DEBUG] Mounted successfully!\n");
-            next_letter++;
-        } else {
+        else
             console_print_string("[DEBUG] Mount failed!\n");
-        }
     }
 
     console_print_string("\n==================================================================\n");
-    console_print_string("[MOUNT] Boot Drive C: ");
-    if (c_mounted && boot_cand_idx >= 0) {
+    console_print_string("[MOUNT] Root filesystem /: ");
+    if (root_mounted && boot_cand_idx >= 0) {
         console_print_string("MOUNTED (FS: ");
         console_print_string(cands[boot_cand_idx].fs_type);
         console_print_string(")\n");
@@ -894,16 +891,11 @@ const char *partitions_detect_fs(const char *dev, uint64_t lba) {
 static volatile uint32_t root_mount_guard;
 
 static bool root_partition_mounted(const char *dev, uint64_t lba) {
-    for (char c = 'A'; c <= 'Z'; c++) {
-        vfs_mount_t *m = vfs_get_mount(c);
-        if (!m || m->dead) continue;
-        if (m->start_lba == lba && strcmp(m->device, dev) == 0) return true;
-    }
-    return false;
+    return vfs_device_partition_mounted(dev, lba);
 }
 
 int partitions_try_mount_root(const char *dev) {
-    if (vfs_get_mount('C')) return 0;
+    if (vfs_root_mounted()) return 0;
     if (__sync_lock_test_and_set(&root_mount_guard, 1)) return -1;
 
     int result = -2;
@@ -917,10 +909,9 @@ int partitions_try_mount_root(const char *dev) {
             const char *fs = partitions_detect_fs(pt->block_device_name, p->start_lba);
             if (!partition_is_root(p, fs)) continue;
             if (root_partition_mounted(pt->block_device_name, p->start_lba)) continue;
-            if (vfs_mount_fs("ext4", pt->block_device_name, 'C',
-                             (void *)p->start_lba) == 0) {
-                vfs_set_boot_drive('C');
-                console_print_string("[ROOT] C: mounted from ");
+            if (vfs_mount_fs_at("ext4", pt->block_device_name, "/",
+                                 (void *)p->start_lba) == 0) {
+                console_print_string("[ROOT] / mounted from ");
                 console_print_string(pt->block_device_name);
                 console_print_string(" partition ");
                 console_print_num(pi + 1);

@@ -9,6 +9,7 @@
 #include <mm/pmm.h>
 #include <bootloader.h>
 #include <scheduler/scheduler.h>
+#include <scheduler/spinlock.h>
 #include <kernel.h>
 #include <errno.h>
 #include <stdio.h>
@@ -16,23 +17,24 @@
 
 #define MAX_FS_TYPES 16
 #define MAX_SYMLINK_DEPTH 8
-#define MAX_MOUNTPOINTS 24
+#define MAX_MOUNTPOINTS 32
 
 typedef struct {
     char path[256];
-    char letter;
+    char source_path[256];
+    vfs_mount_t *mount;
     bool used;
 } mountpoint_t;
 
 static vfs_fs_type_t *fs_types[MAX_FS_TYPES];
-static int fs_type_count = 0;
-
-static vfs_mount_t *drives[26];
+static int fs_type_count;
 static mountpoint_t mountpoints[MAX_MOUNTPOINTS];
-static char boot_drive_letter = 'C';
+static spinlock_t vfs_topology_lock = SPINLOCK_INIT;
 
-static void normalize_path_raw(const char *path, char *norm, size_t cap);
-static bool letter_is_root(char c);
+static int canonicalize_path(const char *path, char *out, size_t cap);
+static bool mount_route(const char *path, vfs_mount_t **mount,
+                        char *source_path, size_t source_cap,
+                        uint32_t *prefix_len);
 
 /* Writable executables must not keep file-granted privileges after their
    contents change. Treat xattr I/O failures as a reason to refuse mutation. */
@@ -50,295 +52,354 @@ static int vfs_drop_file_caps(vfs_node_t *node) {
 }
 
 void vfs_init(void) {
-    memset(drives, 0, sizeof(drives));
     memset(fs_types, 0, sizeof(fs_types));
     memset(mountpoints, 0, sizeof(mountpoints));
     fs_type_count = 0;
-}
-
-void vfs_set_boot_drive(char drive_letter) {
-    if (drive_letter >= 'a' && drive_letter <= 'z') drive_letter -= 32;
-    if (drive_letter >= 'A' && drive_letter <= 'Z') boot_drive_letter = drive_letter;
+    vfs_topology_lock.locked = 0;
 }
 
 int vfs_register_fs(vfs_fs_type_t *fs) {
-    if (fs_type_count >= MAX_FS_TYPES) return -1;
+    if (!fs || !fs->name || !fs->mount) return -EINVAL;
+    if (fs_type_count >= MAX_FS_TYPES) return -ENOSPC;
     fs_types[fs_type_count++] = fs;
     return 0;
 }
 
-int vfs_mount_fs(const char *fs_name, const char *device, char drive_letter, void *data) {
-    if (drive_letter >= 'a' && drive_letter <= 'z') drive_letter -= 32;
-    if (drive_letter < 'A' || drive_letter > 'Z') return -EINVAL;
-    if (drives[drive_letter - 'A']) return -EBUSY;
+static int mountpoint_add(const char *path, vfs_mount_t *mnt,
+                          const char *source_path, bool replace) {
+    char canonical[256];
+    if (canonicalize_path(path, canonical, sizeof(canonical)) != 0) return -EINVAL;
+    if (!source_path) source_path = "";
+    while (*source_path == '/') source_path++;
+    if (source_path[0] &&
+        (((source_path[0] >= 'A' && source_path[0] <= 'Z') ||
+          (source_path[0] >= 'a' && source_path[0] <= 'z')) && source_path[1] == ':'))
+        return -EINVAL;
+    if (strlen(source_path) >= sizeof(mountpoints[0].source_path)) return -ENAMETOOLONG;
 
+    uint64_t flags;
+    spin_lock_irqsave(&vfs_topology_lock, &flags);
+    int slot = -1;
+    for (int i = 0; i < MAX_MOUNTPOINTS; i++) {
+        if (mountpoints[i].used && strcmp(mountpoints[i].path, canonical) == 0) {
+            if (!replace) {
+                spin_unlock_irqrestore(&vfs_topology_lock, flags);
+                return -EBUSY;
+            }
+            slot = i;
+            break;
+        }
+        if (!mountpoints[i].used && slot < 0) slot = i;
+    }
+    if (slot < 0) {
+        spin_unlock_irqrestore(&vfs_topology_lock, flags);
+        return -ENOSPC;
+    }
+    memset(&mountpoints[slot], 0, sizeof(mountpoints[slot]));
+    memcpy(mountpoints[slot].path, canonical, strlen(canonical) + 1);
+    memcpy(mountpoints[slot].source_path, source_path, strlen(source_path) + 1);
+    mountpoints[slot].mount = mnt;
+    mountpoints[slot].used = true;
+    spin_unlock_irqrestore(&vfs_topology_lock, flags);
+    return 0;
+}
+
+int vfs_mount_fs_at(const char *fs_name, const char *device,
+                    const char *target, void *data) {
+    if (!fs_name || !target || target[0] != '/') return -EINVAL;
     vfs_fs_type_t *fs = NULL;
     for (int i = 0; i < fs_type_count; i++) {
-        const char *a = fs_types[i]->name;
-        const char *b = fs_name;
-        while (*a && *a == *b) { a++; b++; }
-        if (*a == 0 && *b == 0) {
+        if (strcmp(fs_types[i]->name, fs_name) == 0) {
             fs = fs_types[i];
             break;
         }
     }
-
     if (!fs) return -ENODEV;
-
     vfs_mount_t *mnt = fs->mount(device, data);
     if (!mnt) return -EIO;
-
-    mnt->drive_letter = drive_letter;
-    mnt->unmount = fs->unmount;
     mnt->dead = false;
     mnt->read_only = false;
+    mnt->open_refs = 0;
+    mnt->unmount = fs->unmount;
     mnt->start_lba = (uint64_t)data;
     memset(mnt->device, 0, sizeof(mnt->device));
     memset(mnt->fs_name, 0, sizeof(mnt->fs_name));
-    if (device) {
-        for (int i = 0; i < (int)sizeof(mnt->device) - 1 && device[i]; i++)
-            mnt->device[i] = device[i];
+    if (device) snprintf(mnt->device, sizeof(mnt->device), "%s", device);
+    snprintf(mnt->fs_name, sizeof(mnt->fs_name), "%s", fs_name);
+    if (canonicalize_path(target, mnt->path, sizeof(mnt->path)) != 0) {
+        if (mnt->unmount) mnt->unmount(mnt);
+        return -EINVAL;
     }
-    if (fs_name) {
-        for (int i = 0; i < (int)sizeof(mnt->fs_name) - 1 && fs_name[i]; i++)
-            mnt->fs_name[i] = fs_name[i];
+    if (mnt->root) mnt->root->mount = mnt;
+    int rc = mountpoint_add(mnt->path, mnt, "", false);
+    if (rc) {
+        if (mnt->unmount) mnt->unmount(mnt);
+        return rc;
     }
-    drives[drive_letter - 'A'] = mnt;
     return 0;
 }
 
-int vfs_umount_fs(char drive_letter) {
-    if (drive_letter >= 'a' && drive_letter <= 'z') drive_letter -= 32;
-    if (drive_letter < 'A' || drive_letter > 'Z') return -EINVAL;
-    if (letter_is_root(drive_letter)) return -EBUSY;
+int vfs_bind_mountpoint_at(const char *path, vfs_mount_t *mount,
+                           const char *source_path) {
+    if (!path || !mount || !source_path || mount->dead) return -EINVAL;
+    return mountpoint_add(path, mount, source_path, false);
+}
 
-    vfs_mount_t *mnt = drives[drive_letter - 'A'];
-    if (!mnt) return -EINVAL;
+vfs_mount_t *vfs_get_mount_at(const char *target) {
+    if (!target) return NULL;
+    char *normalized = normalize_path(target);
+    if (!normalized || strlen(normalized) >= 256) {
+        malloc_free(normalized);
+        return NULL;
+    }
+    char canonical[256];
+    memcpy(canonical, normalized, strlen(normalized) + 1);
+    malloc_free(normalized);
+    uint64_t flags;
+    spin_lock_irqsave(&vfs_topology_lock, &flags);
+    vfs_mount_t *mount = NULL;
+    for (int i = 0; i < MAX_MOUNTPOINTS; i++) {
+        if (mountpoints[i].used && strcmp(mountpoints[i].path, canonical) == 0) {
+            mount = mountpoints[i].mount;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&vfs_topology_lock, flags);
+    return mount;
+}
 
+bool vfs_root_mounted(void) {
+    return vfs_get_mount_at("/") != NULL;
+}
+
+int vfs_umount_at(const char *target) {
+    if (!target) return -EINVAL;
+    char *normalized = normalize_path(target);
+    if (!normalized || strlen(normalized) >= 256) {
+        malloc_free(normalized);
+        return -EINVAL;
+    }
+    char canonical[256];
+    memcpy(canonical, normalized, strlen(normalized) + 1);
+    malloc_free(normalized);
+    if (strcmp(canonical, "/") == 0) return -EBUSY;
+    uint64_t flags;
+    spin_lock_irqsave(&vfs_topology_lock, &flags);
+    vfs_mount_t *mnt = NULL;
+    for (int i = 0; i < MAX_MOUNTPOINTS; i++) {
+        if (mountpoints[i].used && strcmp(mountpoints[i].path, canonical) == 0) {
+            mnt = mountpoints[i].mount;
+            break;
+        }
+    }
+    if (!mnt) {
+        spin_unlock_irqrestore(&vfs_topology_lock, flags);
+        return -EINVAL;
+    }
+    bool primary = strcmp(mnt->path, canonical) == 0;
+    if (!primary) {
+        for (int i = 0; i < MAX_MOUNTPOINTS; i++)
+            if (mountpoints[i].used && mountpoints[i].mount == mnt &&
+                strcmp(mountpoints[i].path, canonical) == 0)
+                memset(&mountpoints[i], 0, sizeof(mountpoints[i]));
+        spin_unlock_irqrestore(&vfs_topology_lock, flags);
+        return 0;
+    }
+    if (mnt->open_refs) {
+        spin_unlock_irqrestore(&vfs_topology_lock, flags);
+        return -EBUSY;
+    }
+    size_t parent_len = strlen(canonical);
+    for (int i = 0; i < MAX_MOUNTPOINTS; i++) {
+        if (!mountpoints[i].used || mountpoints[i].mount == mnt) continue;
+        if (strncmp(mountpoints[i].path, canonical, parent_len) == 0 &&
+            mountpoints[i].path[parent_len] == '/') {
+            spin_unlock_irqrestore(&vfs_topology_lock, flags);
+            return -EBUSY;
+        }
+    }
+    __atomic_store_n(&mnt->dead, true, __ATOMIC_RELEASE);
+    for (int i = 0; i < MAX_MOUNTPOINTS; i++)
+        if (mountpoints[i].used && mountpoints[i].mount == mnt)
+            memset(&mountpoints[i], 0, sizeof(mountpoints[i]));
+    spin_unlock_irqrestore(&vfs_topology_lock, flags);
     inotify_vfs_unmount(mnt);
     if (mnt->unmount) mnt->unmount(mnt);
-    mnt->dead = true;
-
-    drives[drive_letter - 'A'] = NULL;
-    vfs_unbind_mountpoint(drive_letter);
     return 0;
 }
 
-char vfs_alloc_drive_letter(void) {
-    for (char c = 'E'; c <= 'Z'; c++) {
-        if (!drives[c - 'A']) return c;
+bool vfs_device_partition_mounted(const char *device, uint64_t start_lba) {
+    if (!device) return false;
+    uint64_t flags;
+    spin_lock_irqsave(&vfs_topology_lock, &flags);
+    bool found = false;
+    for (int i = 0; i < MAX_MOUNTPOINTS; i++) {
+        vfs_mount_t *mnt = mountpoints[i].mount;
+        if (!mountpoints[i].used || !mnt || mnt->dead || strcmp(mnt->device, device)) continue;
+        if (mnt->start_lba == start_lba) { found = true; break; }
+    }
+    spin_unlock_irqrestore(&vfs_topology_lock, flags);
+    return found;
+}
+
+int vfs_umount_device(const char *device) {
+    if (!device) return -EINVAL;
+    for (;;) {
+        char target[256] = {0};
+        size_t target_len = 0;
+        bool root_match = false;
+        uint64_t flags;
+        spin_lock_irqsave(&vfs_topology_lock, &flags);
+        for (int i = 0; i < MAX_MOUNTPOINTS; i++) {
+            vfs_mount_t *mnt = mountpoints[i].mount;
+            if (!mountpoints[i].used || !mnt || strcmp(mnt->device, device) != 0) continue;
+            if (strcmp(mountpoints[i].path, "/") == 0) {
+                root_match = true;
+                continue;
+            }
+            size_t len = strlen(mountpoints[i].path);
+            if (len > target_len) {
+                memcpy(target, mountpoints[i].path, len + 1);
+                target_len = len;
+            }
+        }
+        spin_unlock_irqrestore(&vfs_topology_lock, flags);
+        if (!target[0]) return root_match ? -EBUSY : 0;
+        int rc = vfs_umount_at(target);
+        if (rc) return rc;
+    }
+}
+
+uint32_t vfs_mount_count(void) {
+    uint64_t flags;
+    spin_lock_irqsave(&vfs_topology_lock, &flags);
+    uint32_t count = 0;
+    for (int i = 0; i < MAX_MOUNTPOINTS; i++) if (mountpoints[i].used) count++;
+    spin_unlock_irqrestore(&vfs_topology_lock, flags);
+    return count;
+}
+
+int vfs_mount_snapshot(uint32_t index, char *target, uint32_t target_cap,
+                       char *device, uint32_t device_cap,
+                       char *fs_name, uint32_t fs_cap, uint64_t *start_lba) {
+    if (!target || !target_cap || !device || !device_cap || !fs_name || !fs_cap) return -EINVAL;
+    uint64_t flags;
+    spin_lock_irqsave(&vfs_topology_lock, &flags);
+    uint32_t seen = 0;
+    mountpoint_t *mp = NULL;
+    for (int i = 0; i < MAX_MOUNTPOINTS; i++) {
+        if (mountpoints[i].used && seen++ == index) { mp = &mountpoints[i]; break; }
+    }
+    if (!mp || !mp->mount || mp->mount->dead) {
+        spin_unlock_irqrestore(&vfs_topology_lock, flags);
+        return -ENOENT;
+    }
+    snprintf(target, target_cap, "%s", mp->path);
+    snprintf(device, device_cap, "%s", mp->mount->device);
+    snprintf(fs_name, fs_cap, "%s", mp->mount->fs_name);
+    if (start_lba) *start_lba = mp->mount->start_lba;
+    spin_unlock_irqrestore(&vfs_topology_lock, flags);
+    return 0;
+}
+
+static bool mount_route(const char *path, vfs_mount_t **mount,
+                        char *source_path, size_t source_cap,
+                        uint32_t *prefix_len) {
+    if (mount) *mount = NULL;
+    if (source_path && source_cap) source_path[0] = 0;
+    if (prefix_len) *prefix_len = 0;
+    if (!path) return false;
+    uint64_t flags;
+    spin_lock_irqsave(&vfs_topology_lock, &flags);
+    size_t best = 0;
+    mountpoint_t *route = NULL;
+    size_t path_len = strlen(path);
+    for (int i = 0; i < MAX_MOUNTPOINTS; i++) {
+        if (!mountpoints[i].used || !mountpoints[i].mount || mountpoints[i].mount->dead) continue;
+        size_t len = strlen(mountpoints[i].path);
+        bool match = len == 1 && mountpoints[i].path[0] == '/' ?
+                     path[0] == '/' :
+                     (len <= path_len && strncmp(path, mountpoints[i].path, len) == 0 &&
+                      (path[len] == '/' || path[len] == '\0'));
+        if (match && len >= best) { best = len; route = &mountpoints[i]; }
+    }
+    if (route) {
+        if (mount) *mount = route->mount;
+        if (source_path && source_cap)
+            snprintf(source_path, source_cap, "%s", route->source_path);
+        if (prefix_len) *prefix_len = (uint32_t)best;
+    }
+    spin_unlock_irqrestore(&vfs_topology_lock, flags);
+    return route != NULL;
+}
+
+static int canonicalize_path(const char *path, char *out, size_t cap) {
+    if (!path || !out || cap < 2 || path[0] != '/') return -EINVAL;
+    size_t out_len = 1;
+    out[0] = '/';
+    out[1] = 0;
+    const char *p = path;
+    while (*p == '/') p++;
+    while (*p) {
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - start);
+        while (*p == '/') p++;
+        if (!len || (len == 1 && start[0] == '.')) continue;
+        if (len == 2 && start[0] == '.' && start[1] == '.') {
+            if (out_len > 1) {
+                while (out_len > 1 && out[out_len - 1] != '/') out_len--;
+                if (out_len > 1) out_len--;
+                out[out_len] = 0;
+            }
+            continue;
+        }
+        if (out_len > 1) {
+            if (out_len + 1 >= cap) return -ENAMETOOLONG;
+            out[out_len++] = '/';
+        }
+        if (out_len + len >= cap) return -ENAMETOOLONG;
+        memcpy(out + out_len, start, len);
+        out_len += len;
+        out[out_len] = 0;
     }
     return 0;
 }
 
-bool vfs_drive_mounted(char drive_letter) {
-    if (drive_letter >= 'a' && drive_letter <= 'z') drive_letter -= 32;
-    if (drive_letter < 'A' || drive_letter > 'Z') return false;
-    return drives[drive_letter - 'A'] != NULL;
-}
-
-vfs_mount_t *vfs_get_mount(char drive_letter) {
-    if (drive_letter >= 'a' && drive_letter <= 'z') drive_letter -= 32;
-    if (drive_letter < 'A' || drive_letter > 'Z') return NULL;
-    return drives[drive_letter - 'A'];
-}
-
-int vfs_bind_mountpoint(const char *path, char letter) {
-    if (!path || !path[0]) return -EINVAL;
-    if (letter >= 'a' && letter <= 'z') letter -= 32;
-    if (letter < 'A' || letter > 'Z') return -EINVAL;
-
-    char raw[512];
-    normalize_path_raw(path, raw, sizeof(raw));
-    if (raw[0] < 'A' || raw[0] > 'Z' || raw[1] != ':') return -EINVAL;
-
-    size_t len = strlen(raw);
-    while (len > 3 && raw[len - 1] == '/') raw[--len] = 0;
-
-    for (int i = 0; i < MAX_MOUNTPOINTS; i++) {
-        if (mountpoints[i].used && mountpoints[i].letter == letter) {
-            memset(&mountpoints[i], 0, sizeof(mountpoints[i]));
-        }
-    }
-    for (int i = 0; i < MAX_MOUNTPOINTS; i++) {
-        if (!mountpoints[i].used) {
-            memcpy(mountpoints[i].path, raw, len + 1);
-            mountpoints[i].letter = letter;
-            mountpoints[i].used = true;
-            return 0;
-        }
-    }
-    return -ENOSPC;
-}
-
-void vfs_unbind_mountpoint(char letter) {
-    if (letter >= 'a' && letter <= 'z') letter -= 32;
-    for (int i = 0; i < MAX_MOUNTPOINTS; i++) {
-        if (mountpoints[i].used && mountpoints[i].letter == letter)
-            memset(&mountpoints[i], 0, sizeof(mountpoints[i]));
-    }
-}
-
-char vfs_mountpoint_lookup(const char *normalized_path, uint32_t *prefix_len) {
-    if (!normalized_path) return 0;
-    char best = 0;
-    uint32_t best_len = 0;
-    size_t nlen = strlen(normalized_path);
-    for (int i = 0; i < MAX_MOUNTPOINTS; i++) {
-        if (!mountpoints[i].used) continue;
-        size_t plen = strlen(mountpoints[i].path);
-        if (plen > nlen || plen <= best_len) continue;
-        if (strncmp(normalized_path, mountpoints[i].path, plen) != 0) continue;
-        if (normalized_path[plen] != '/' && normalized_path[plen] != '\0') continue;
-        best = mountpoints[i].letter;
-        best_len = (uint32_t)plen;
-    }
-    if (prefix_len) *prefix_len = best_len;
-    return best;
-}
-
-const char *vfs_mountpoint_path(char letter) {
-    if (letter >= 'a' && letter <= 'z') letter -= 32;
-    for (int i = 0; i < MAX_MOUNTPOINTS; i++) {
-        if (mountpoints[i].used && mountpoints[i].letter == letter)
-            return mountpoints[i].path;
-    }
-    return NULL;
-}
-
-static bool letter_is_root(char c) {
-    return c == boot_drive_letter || c == 'D';
-}
-
-static void normalize_path_raw(const char *path, char *norm, size_t cap) {
-    if (!path || !norm || cap < 8) return;
-    memset(norm, 0, cap);
-
-    if (path[0] == '/' && path[1] == 'p' && path[2] == 'r' && path[3] == 'o' &&
-        path[4] == 'c' && (path[5] == '/' || path[5] == '\0')) {
-        /* devfs registers proc/partitions, proc/mounts, ... under its
-           synthetic proc directory. Keep /proc in the devfs-relative path:
-           mapping it to D:/ made /proc an alias for /dev and hid the files. */
-        norm[0] = 'D'; norm[1] = ':';
-        if (strcmp(path, "/proc/self/mountinfo") == 0) {
-            const char *alias = "/proc/mountinfo";
-            size_t j = 2;
-            for (size_t i = 0; alias[i] && j < cap - 1; i++) norm[j++] = alias[i];
-            norm[j] = 0;
-            return;
-        }
-        size_t j = 2;
-        for (size_t i = 0; path[i] && j < cap - 1; i++) norm[j++] = path[i];
-        norm[j] = 0;
-        return;
-    }
-
-    if (path[0] == '/' && path[1] == 's' && path[2] == 'y' && path[3] == 's' &&
-        (path[4] == '/' || path[4] == '\0')) {
-        /* Minimal block sysfs lives under devfs, alongside procfs. */
-        norm[0] = 'D'; norm[1] = ':';
-        size_t j = 2;
-        for (size_t i = 0; path[i] && j < cap - 1; i++) norm[j++] = path[i];
-        norm[j] = 0;
-        return;
-    }
-
-    if (path[0] == '/' && path[1] == 'd' && path[2] == 'e' && path[3] == 'v' &&
-       (path[4] == '/' || path[4] == '\0')) {
-        norm[0] = 'D';
-        norm[1] = ':';
-        if (path[4] == '\0') {
-            norm[2] = '/';
-            norm[3] = '\0';
-            return;
-        }
-        size_t j = 2;
-        for (size_t i = 4; path[i] && j < cap - 1; i++) norm[j++] = path[i];
-        norm[j] = 0;
-        return;
-    }
-
-    if (((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':') {
-        size_t i = 0;
-        while (path[i] && i < cap - 1) { norm[i] = path[i]; i++; }
-        if (norm[0] >= 'a' && norm[0] <= 'z') norm[0] -= 32;
-        norm[i] = '\0';
-        return;
-    }
-
+char *normalize_path(const char *path) {
+    if (!path || !path[0]) return NULL;
+    char absolute[512];
     if (path[0] == '/') {
-        norm[0] = boot_drive_letter;
-        norm[1] = ':';
-        size_t j = 2;
-        for (size_t i = 0; path[i] && j < cap - 1; i++) norm[j++] = path[i];
-        norm[j] = '\0';
-        return;
+        if (strlen(path) >= sizeof(absolute)) return NULL;
+        memcpy(absolute, path, strlen(path) + 1);
+    } else {
+        process_t *p = get_current_process();
+        const char *cwd = (p && p->cwd[0] == '/') ? p->cwd : "/";
+        size_t cwd_len = strlen(cwd), path_len = strlen(path);
+        if (cwd_len + path_len + 2 >= sizeof(absolute)) return NULL;
+        memcpy(absolute, cwd, cwd_len);
+        size_t at = cwd_len;
+        if (!at || absolute[at - 1] != '/') absolute[at++] = '/';
+        memcpy(absolute + at, path, path_len + 1);
     }
-
-    process_t *p = get_current_process();
-    const char *cwd = (p && p->cwd[0]) ? p->cwd : "/";
-
-    if (cwd[0] == '/') {
-        /* Resolve relative names against the logical POSIX cwd first. This
-           makes `proc` from / and `partitions` from /proc use the same
-           special mapping as their absolute counterparts. */
-        char absolute[512];
-        size_t j = 0;
-        for (size_t i = 0; cwd[i] && j < sizeof(absolute) - 1; i++) absolute[j++] = cwd[i];
-        if (j == 0 || absolute[j - 1] != '/') absolute[j++] = '/';
-        for (size_t i = 0; path[i] && j < sizeof(absolute) - 1; i++) absolute[j++] = path[i];
-        absolute[j] = '\0';
-        normalize_path_raw(absolute, norm, cap);
-        return;
-    }
-
-    char target_drive = boot_drive_letter;
-
-    if ((cwd[0] == 'D' || cwd[0] == 'd') && cwd[1] == ':')
-        target_drive = 'D';
-
-    norm[0] = target_drive;
-    norm[1] = ':';
-    size_t j = 2;
-    if (((cwd[0] >= 'A' && cwd[0] <= 'Z') || (cwd[0] >= 'a' && cwd[0] <= 'z')) && cwd[1] == ':') {
-        for (size_t i = 2; cwd[i] && j < cap - 2; i++) norm[j++] = cwd[i];
-    }
-
-    if (j == 2 || norm[j - 1] != '/') norm[j++] = '/';
-    size_t i = 0;
-    while (path[i] && j < cap - 1) norm[j++] = path[i++];
-    norm[j] = '\0';
+    char canonical[512];
+    if (canonicalize_path(absolute, canonical, sizeof(canonical)) != 0) return NULL;
+    char *norm = malloc_alloc(strlen(canonical) + 1);
+    if (norm) memcpy(norm, canonical, strlen(canonical) + 1);
+    return norm;
 }
 
-char* normalize_path(const char *path) {
-    if (!path) return NULL;
-
-    char raw[512];
-    normalize_path_raw(path, raw, sizeof(raw));
-
-    char *norm = (char *)malloc_alloc(512);
-    if (!norm) return NULL;
-    memset(norm, 0, 512);
-
-    uint32_t prefix_len = 0;
-    char letter = vfs_mountpoint_lookup(raw, &prefix_len);
-    if (!letter || prefix_len < 2) {
-        memcpy(norm, raw, strlen(raw) + 1);
-        return norm;
-    }
-
-    norm[0] = letter;
-    norm[1] = ':';
-    const char *rest = raw + prefix_len;
-    if (*rest == '\0') {
-        norm[2] = '/';
-        norm[3] = '\0';
-        return norm;
-    }
-    size_t j = 2;
-    while (*rest && j < 511) norm[j++] = *rest++;
-    norm[j] = '\0';
-    return norm;
+static bool compose_backing_path(const char *source, const char *visible,
+                                 uint32_t prefix_len, char *out, size_t cap) {
+    size_t source_len = strlen(source);
+    const char *rest = visible + prefix_len;
+    while (*rest == '/') rest++;
+    if (source_len + (*rest ? 1 : 0) + strlen(rest) >= cap) return false;
+    memcpy(out, source, source_len);
+    size_t at = source_len;
+    if (at && *rest) out[at++] = '/';
+    memcpy(out + at, rest, strlen(rest) + 1);
+    return true;
 }
 
 static vfs_node_t *vfs_resolve_path_options(const char *path, bool parent_only,
@@ -346,22 +407,26 @@ static vfs_node_t *vfs_resolve_path_options(const char *path, bool parent_only,
     if (!path) return NULL;
     char *norm = normalize_path(path);
     if (!norm) return NULL;
-    if (norm[0] < 'A' || norm[0] > 'Z' || norm[1] != ':') {
+
+    vfs_mount_t *mnt = NULL;
+    char source[256] = {0};
+    uint32_t prefix_len = 0;
+    if (!mount_route(norm, &mnt, source, sizeof(source), &prefix_len) ||
+        !mnt || !mnt->root) {
+        malloc_free(norm);
+        return NULL;
+    }
+    char work[512];
+    if (!compose_backing_path(source, norm, prefix_len, work, sizeof(work))) {
         malloc_free(norm);
         return NULL;
     }
 
-    vfs_mount_t *mnt = drives[norm[0] - 'A'];
-    if (!mnt || !mnt->root) { malloc_free(norm); return NULL; }
-
     vfs_node_t *current = mnt->root;
-    /* Track ancestors for relative symlinks containing '..'. A symlink is
-       expanded in-place instead of recursively calling vfs_resolve_path(),
-       so loops (including absolute loops) share one depth limit. */
     vfs_node_t *parents[256];
     uint32_t parent_count = 0;
     uint32_t symlink_count = 0;
-    char *p = norm + 2;
+    char *p = work;
 
     while (*p && current) {
         while (*p == '/') p++;
@@ -376,8 +441,6 @@ static vfs_node_t *vfs_resolve_path_options(const char *path, bool parent_only,
         token[t] = '\0';
         while (*p == '/') p++;
 
-        /* A final-file DAC check is not enough: each traversed directory
-           must grant search permission, including parents of mutations. */
         process_t *caller = get_current_process();
         if (caller && !caller->is_kernel_process &&
             (current->type != VFS_TYPE_DIR ||
@@ -400,7 +463,6 @@ static vfs_node_t *vfs_resolve_path_options(const char *path, bool parent_only,
             current = NULL;
             break;
         }
-
         vfs_node_t *next = current->ops->lookup(current, token);
         if (!next) { current = NULL; break; }
         if (next->type == VFS_TYPE_SYMLINK && !(nofollow_last && !*p)) {
@@ -415,40 +477,50 @@ static vfs_node_t *vfs_resolve_path_options(const char *path, bool parent_only,
                 break;
             }
             target[len] = '\0';
-            char *absolute = NULL;
-            const char *replacement = target;
-            if (target[0] == '/' ||
-                (((target[0] >= 'A' && target[0] <= 'Z') ||
-                  (target[0] >= 'a' && target[0] <= 'z')) && target[1] == ':')) {
-                absolute = normalize_path(target);
-                if (!absolute || absolute[0] < 'A' || absolute[0] > 'Z' ||
-                    absolute[1] != ':' || !(mnt = drives[absolute[0] - 'A']) ||
-                    !mnt->root) {
+            if (target[0] == '/') {
+                char *absolute = normalize_path(target);
+                char abs_source[256] = {0};
+                uint32_t abs_prefix = 0;
+                vfs_mount_t *abs_mount = NULL;
+                char replacement[512];
+                if (!absolute ||
+                    !mount_route(absolute, &abs_mount, abs_source, sizeof(abs_source), &abs_prefix) ||
+                    !abs_mount || !abs_mount->root ||
+                    !compose_backing_path(abs_source, absolute, abs_prefix,
+                                          replacement, sizeof(replacement))) {
                     malloc_free(absolute);
                     current = NULL;
                     break;
                 }
+                mnt = abs_mount;
                 current = mnt->root;
                 parent_count = 0;
-                replacement = absolute + 2;
-            }
-
-            /* p still points at the remaining components in norm. Never
-               format directly into norm: source and destination overlap. */
-            char expanded[512];
-            size_t prefix = strlen(replacement), tail = strlen(p);
-            size_t separator = prefix && replacement[prefix - 1] != '/' && tail ? 1 : 0;
-            if (prefix + separator + tail >= sizeof(expanded)) {
+                size_t base = strlen(replacement), tail = strlen(p);
+                char expanded[512];
+                if (base + (base && tail ? 1 : 0) + tail >= sizeof(expanded)) {
+                    malloc_free(absolute);
+                    current = NULL;
+                    break;
+                }
+                memcpy(expanded, replacement, base);
+                if (base && tail) expanded[base++] = '/';
+                memcpy(expanded + base, p, tail + 1);
+                memcpy(work, expanded, base + tail + 1);
+                p = work;
                 malloc_free(absolute);
+                continue;
+            }
+            size_t prefix = strlen(target), tail = strlen(p);
+            char expanded[512];
+            if (prefix + (prefix && tail ? 1 : 0) + tail >= sizeof(expanded)) {
                 current = NULL;
                 break;
             }
-            memcpy(expanded, replacement, prefix);
-            if (separator) expanded[prefix++] = '/';
+            memcpy(expanded, target, prefix);
+            if (prefix && tail) expanded[prefix++] = '/';
             memcpy(expanded + prefix, p, tail + 1);
-            memcpy(norm + 2, expanded, prefix + tail + 1);
-            p = norm + 2;
-            malloc_free(absolute);
+            memcpy(work, expanded, prefix + tail + 1);
+            p = work;
             continue;
         }
         if (parent_count == sizeof(parents) / sizeof(parents[0])) {
@@ -501,20 +573,53 @@ int vfs_check_access(vfs_node_t *node, uint32_t uid, uint32_t gid, int req_perms
 }
 
 vfs_file_t *vfs_open_node(vfs_node_t *node, uint32_t flags) {
-    if (!node) return NULL;
+    if (!node || __atomic_load_n(&node->dead, __ATOMIC_ACQUIRE)) return NULL;
     if ((flags & VFS_O_TRUNC) && vfs_drop_file_caps(node)) return NULL;
 
+    /* Pin the vnode while the open file description exists. Device removal
+       can hide it from lookup immediately, but cannot recycle its slot while
+       a descriptor still refers to it. Recheck after pinning to close the
+       lookup/unregister race. */
+    __atomic_add_fetch(&node->open_refs, 1, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&node->dead, __ATOMIC_ACQUIRE)) {
+        __atomic_sub_fetch(&node->open_refs, 1, __ATOMIC_RELEASE);
+        return NULL;
+    }
+
+    /* Serialize mount pinning with detach/unmount: a dead mount may be freed
+       immediately after it is removed from the topology. */
+    uint64_t mount_flags;
+    spin_lock_irqsave(&vfs_topology_lock, &mount_flags);
+    vfs_mount_t *mount = node->mount;
+    if (mount && __atomic_load_n(&mount->dead, __ATOMIC_ACQUIRE)) {
+        spin_unlock_irqrestore(&vfs_topology_lock, mount_flags);
+        __atomic_sub_fetch(&node->open_refs, 1, __ATOMIC_RELEASE);
+        return NULL;
+    }
+    if (mount) __atomic_add_fetch(&mount->open_refs, 1, __ATOMIC_ACQ_REL);
+    spin_unlock_irqrestore(&vfs_topology_lock, mount_flags);
+
     vfs_file_t *file = malloc_alloc(sizeof(vfs_file_t));
-    if (!file) return NULL;
+    if (!file) {
+        if (mount) __atomic_sub_fetch(&mount->open_refs, 1, __ATOMIC_RELEASE);
+        __atomic_sub_fetch(&node->open_refs, 1, __ATOMIC_RELEASE);
+        return NULL;
+    }
 
     memset(file, 0, sizeof(vfs_file_t));
     file->node = node;
     file->flags = flags;
     file->offset = (flags & VFS_O_APPEND) ? node->size : 0;
     file->refcount = 1;
+    file->node_pinned = true;
+    file->mount_pinned = mount != NULL;
+    file->mount = mount;
 
     if (file->node->file_ops && file->node->file_ops->open) {
         if (file->node->file_ops->open(file) < 0) {
+            if (file->mount_pinned)
+                __atomic_sub_fetch(&file->mount->open_refs, 1, __ATOMIC_RELEASE);
+            __atomic_sub_fetch(&node->open_refs, 1, __ATOMIC_RELEASE);
             malloc_free(file);
             return NULL;
         }
@@ -583,7 +688,9 @@ int vfs_fd_release(process_fd_table_t *table, int fd) {
 }
 
 int vfs_read(vfs_file_t *file, void *buf, uint64_t count) {
-    if (!file || !file->node || !file->node->file_ops || !file->node->file_ops->read)
+    if (!file || !file->node) return -EBADF;
+    if (__atomic_load_n(&file->node->dead, __ATOMIC_ACQUIRE)) return -ENODEV;
+    if (!file->node->file_ops || !file->node->file_ops->read)
         return -1;
     if (!(file->flags & VFS_O_READ)) return -EBADF;
     int result = file->node->file_ops->read(file, buf, count);
@@ -592,8 +699,9 @@ int vfs_read(vfs_file_t *file, void *buf, uint64_t count) {
 }
 
 int vfs_write(vfs_file_t *file, const void *buf, uint64_t count) {
-    if (!file || !file->node || !file->node->file_ops || !file->node->file_ops->write)
-        return -1;
+    if (!file || !file->node) return -EBADF;
+    if (__atomic_load_n(&file->node->dead, __ATOMIC_ACQUIRE)) return -ENODEV;
+    if (!file->node->file_ops || !file->node->file_ops->write) return -EINVAL;
     vfs_node_t *node = file->node;
     if (!(file->flags & VFS_O_WRITE)) return -EBADF;
     if (count) {
@@ -612,7 +720,8 @@ int vfs_write(vfs_file_t *file, const void *buf, uint64_t count) {
 }
 
 int vfs_readdir(vfs_file_t *file, vfs_dirent_t *dirent) {
-    if (!file || !file->node || !dirent) return -1;
+    if (!file || !file->node || !dirent) return -EINVAL;
+    if (__atomic_load_n(&file->node->dead, __ATOMIC_ACQUIRE)) return -ENODEV;
     if (file->has_pending_dirent) {
         *dirent = file->pending_dirent;
         file->has_pending_dirent = false;
@@ -645,7 +754,11 @@ int vfs_close(vfs_file_t *file) {
     if (file->node && file->node->file_ops && file->node->file_ops->close) {
         res = file->node->file_ops->close(file);
     }
-    
+    if (file->mount_pinned && file->mount)
+        __atomic_sub_fetch(&file->mount->open_refs, 1, __ATOMIC_RELEASE);
+    if (file->node_pinned && file->node)
+        __atomic_sub_fetch(&file->node->open_refs, 1, __ATOMIC_RELEASE);
+
     malloc_free(file);
     return res;
 }

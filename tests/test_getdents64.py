@@ -55,6 +55,7 @@ typedef struct {
 typedef struct vfs_node {
     vfs_node_type_t type;
     vfs_file_ops_t *file_ops;
+    bool dead;
 } vfs_node_t;
 
 typedef struct vfs_file {
@@ -99,7 +100,7 @@ static vfs_file_ops_t dir_ops = { .readdir = backend_readdir };
 ''' + fragment + r'''
 int main(void) {
     static char buf[256];
-    static vfs_node_t dirnode = { VFS_TYPE_DIR, &dir_ops };
+    static vfs_node_t dirnode = { .type = VFS_TYPE_DIR, .file_ops = &dir_ops };
     static vfs_file_t dir = { .node = &dirnode };
     table.fds[2] = &dir;
 
@@ -138,7 +139,7 @@ int main(void) {
     assert(sys_getdents64_impl(2, (uint64_t)buf, sizeof(buf)) == 0);
 
     /* Wrong descriptor kinds and sizes. */
-    static vfs_node_t filenode = { VFS_TYPE_FILE, &dir_ops };
+    static vfs_node_t filenode = { .type = VFS_TYPE_FILE, .file_ops = &dir_ops };
     static vfs_file_t plain = { .node = &filenode };
     table.fds[3] = &plain;
     assert((int64_t)sys_getdents64_impl(3, (uint64_t)buf, 64) == -ENOTDIR);
