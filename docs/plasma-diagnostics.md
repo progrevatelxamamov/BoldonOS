@@ -4,7 +4,7 @@
 Нельзя воспроизвести `startplasma-wayland` только сборкой ядра. Отдельный
 минимальный GPT/ext4-образ со статическим framebuffer-пробником был создан
 **вне репозитория** (`/tmp/boldonos-plasma-lab/`) и загружен в QEMU 11 с
-OVMF + Limine v11. Гость смонтировал C:, проверил `FBIOGET_FSCREENINFO`,
+OVMF + Limine v11. Гость смонтировал POSIX-корень `/`, проверил `FBIOGET_FSCREENINFO`,
 `FBIOGET_VSCREENINFO`, 4-КиБ mmap `/dev/fb0` и запись/чтение пикселя:
 `LIMINE FRAMEBUFFER PASS` (1280×800×32). Затем тот же пробник под
 **тестовым** именем `startplasma-wayland` подтвердил маркеры exec и чтение

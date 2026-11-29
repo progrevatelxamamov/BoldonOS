@@ -85,7 +85,6 @@ static void str_copy(char *dst, const char *src, uint32_t cap) {
 static const char *strip_dev(const char *name) {
     if (!name) return "";
     if (strncmp(name, "/dev/", 5) == 0) return name + 5;
-    if (strncmp(name, "D:/", 3) == 0) return name + 3;
     if (name[0] == '/') return name + 1;
     return name;
 }
@@ -502,12 +501,7 @@ static int register_partition_nodes(const char *dev, struct partition_table *pt,
 }
 
 static bool partition_already_mounted(const char *dev, uint64_t lba) {
-    for (char letter = 'A'; letter <= 'Z'; letter++) {
-        vfs_mount_t *mnt = vfs_get_mount(letter);
-        if (mnt && !mnt->dead && mnt->start_lba == lba &&
-            strcmp(mnt->device, dev) == 0) return true;
-    }
-    return false;
+    return vfs_device_partition_mounted(dev, lba);
 }
 
 static void auto_mount_partitions(const char *dev, struct partition_table *pt,
@@ -528,7 +522,10 @@ static void auto_mount_partitions(const char *dev, struct partition_table *pt,
         } else {
             snprintf(name, sizeof(name), "/dev/%sp%u", dev, i + 1);
         }
-        snprintf(target, sizeof(target), "/media/%s", strip_dev(name));
+        snprintf(target, sizeof(target), "/mnt/volumes/%s", strip_dev(name));
+        (void)vfs_mkdir("/mnt", 0755);
+        (void)vfs_mkdir("/mnt/volumes", 0755);
+        (void)vfs_mkdir(target, 0755);
         if (vfs_mount(name, target, fs, 0, NULL) == 0) {
             console_print_string("[HOTPLUG] mounted ");
             console_print_string(name);
@@ -566,11 +563,10 @@ static int device_add(const char *dev, bool auto_mount) {
 
     (void)register_partition_nodes(dev, pt, alias);
     int root_res = -1;
-    if (!vfs_get_mount('C')) root_res = partitions_try_mount_root(dev);
-    if (root_res == 0) console_print_string("[HOTPLUG] root filesystem became available as C:\n");
-    /* Do not take a potential root partition for /media before C: is ready.
-       The root probe skips mounted partitions, so that would defeat retries. */
-    if (auto_mount && vfs_get_mount('C')) auto_mount_partitions(dev, pt, alias);
+    if (!vfs_root_mounted()) root_res = partitions_try_mount_root(dev);
+    if (root_res == 0) console_print_string("[HOTPLUG] root filesystem became available at /\n");
+    /* Do not mount potential root candidates under /mnt before root is ready. */
+    if (auto_mount && vfs_root_mounted()) auto_mount_partitions(dev, pt, alias);
     return 0;
 }
 
@@ -578,9 +574,10 @@ void partitions_device_remove(const char *name) {
     if (!name) return;
     const char *dev = strip_dev(name);
 
-    for (char c = 'E'; c <= 'Z'; c++) {
-        vfs_mount_t *mnt = vfs_get_mount(c);
-        if (mnt && str_eq(mnt->device, dev)) vfs_umount_fs(c);
+    int umount_rc = vfs_umount_device(dev);
+    if (umount_rc) {
+        console_print_string("[HOTPLUG] keeping device namespace while mounts are busy\n");
+        return;
     }
 
     bcache_invalidate_device(dev);
@@ -700,10 +697,10 @@ int partitions_proc_partitions(char *buf, uint32_t len) {
     return (int)pos;
 }
 
-/* Once C: is available, attach partitions seen before the root device.
+/* Once the root mount is available, attach partitions found before it.
    Never mount a partition twice (especially not the root itself). */
 static void auto_mount_known_partitions(void) {
-    if (!vfs_get_mount('C')) return;
+    if (!vfs_root_mounted()) return;
     for (int i = 0; i < known_count; i++) {
         struct partition_table *pt = get_partition_struct(known[i]);
         if (pt) auto_mount_partitions(known[i], pt, disk_alias[i]);
@@ -740,12 +737,12 @@ static void hotplug_task(void) {
             next = now + 200;
             hotplug_scan();
         }
-        if (hotplug_ready && !vfs_get_mount('C') && now >= next_root) {
+        if (hotplug_ready && !vfs_root_mounted() && now >= next_root) {
             next_root = now + 2000;
             if (partitions_try_mount_root(NULL) == 0)
-                console_print_string("[HOTPLUG] root filesystem became available as C:\n");
+                console_print_string("[HOTPLUG] root filesystem became available at /\n");
         }
-        if (!vfs_get_mount('C')) media_scanned = false;
+        if (!vfs_root_mounted()) media_scanned = false;
         else if (hotplug_ready && !media_scanned) {
             auto_mount_known_partitions();
             media_scanned = true;
@@ -759,6 +756,9 @@ void partitions_hotplug_start(void) {
     devfs_register_device("proc/partitions", VFS_TYPE_FILE, &proc_ops, (void *)(uintptr_t)1);
     devfs_register_device("proc/mounts",     VFS_TYPE_FILE, &proc_ops, (void *)(uintptr_t)2);
     devfs_register_device("proc/mountinfo",  VFS_TYPE_FILE, &proc_ops, (void *)(uintptr_t)3);
+    /* /proc/self is a relative symlink, as on Linux. The namespace mounts
+       /proc at the proc subtree; resolving self/mountinfo then stays there. */
+    devfs_register_symlink("proc/self", ".");
     devfs_register_device("diskctl",         VFS_TYPE_CHAR_DEV, &ctl_ops,  (void *)(uintptr_t)4);
 
     for (int i = 0; i < MAX_BLOCK_DEVICES; i++) {
@@ -785,7 +785,7 @@ void partitions_hotplug_start(void) {
     console_print_num(known_count);
     console_print_string("\n");
 
-    if (!vfs_get_mount('C')) partitions_try_mount_root(NULL);
+    if (!vfs_root_mounted()) partitions_try_mount_root(NULL);
 
     hotplug_ready = true;
     create_task_kernel((void *)hotplug_task, "hotplug");

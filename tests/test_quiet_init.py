@@ -10,7 +10,7 @@ platform = (root / 'kernel/src/usb/libpayload_platform.c').read_text()
 
 assert 'console_print_string("[EXEC] IRET target SS=0x1B' not in elf
 assert '[INIT] Starting /etc/init.sh' not in init
-assert '[INIT] C: device=' not in init
+assert 'C:' not in init
 assert '[INIT] /proc/partitions missing' in init
 assert '[INIT] execve /bin/sh (' in init
 assert '#define USB_DEBUG' not in compat

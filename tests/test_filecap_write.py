@@ -15,6 +15,7 @@ code=r'''
 #include <assert.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include <string.h>
 #include <errno.h>
 #define VFS_TYPE_FILE 1
@@ -26,7 +27,7 @@ typedef struct vfs_file vfs_file_t;
 typedef struct { int (*getxattr)(vfs_node_t *,const char *,void *,uint64_t);
                  int (*removexattr)(vfs_node_t *,const char *); } vfs_node_ops_t;
 typedef struct { int (*write)(vfs_file_t *,const void *,uint64_t); } vfs_file_ops_t;
-struct vfs_node { int type; vfs_node_ops_t *ops; vfs_file_ops_t *file_ops; };
+struct vfs_node { int type; vfs_node_ops_t *ops; vfs_file_ops_t *file_ops; bool dead; };
 struct vfs_file { vfs_node_t *node; uint32_t flags; };
 static int present=1, failure=0, writes=0, removed=0, attrs=0, modifies=0;
 static int get_attr(vfs_node_t *node,const char *name,void *value,uint64_t len) {
@@ -49,7 +50,7 @@ static void inotify_vfs_event(vfs_node_t *node,uint32_t mask,const char *name) {
 int main(void) {
     vfs_node_ops_t ops={get_attr,remove_attr};
     vfs_file_ops_t fops={backend_write};
-    vfs_node_t node={VFS_TYPE_FILE,&ops,&fops};
+    vfs_node_t node={.type=VFS_TYPE_FILE,.ops=&ops,.file_ops=&fops};
     vfs_file_t file={&node,VFS_O_WRITE};
     assert(vfs_write(&file,"a",1)==1 && removed==1 && writes==1 && attrs==1 && modifies==1);
     assert(vfs_write(&file,"b",1)==1 && removed==1 && writes==2);

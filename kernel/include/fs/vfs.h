@@ -108,7 +108,9 @@ typedef struct vfs_node {
     uint32_t mode;
     uint32_t uid;
     uint32_t gid;
-    uint32_t refcount;
+    uint32_t refcount; /* filesystem-owned references; retained for backends */
+    uint32_t open_refs; /* open file descriptions holding this vnode */
+    bool dead;          /* removed device/dentry target; reject new I/O */
     struct vfs_mount *mount;
     void *fs_data;
     vfs_node_ops_t *ops;
@@ -120,6 +122,9 @@ typedef struct vfs_file {
     uint64_t offset;
     uint32_t flags;
     uint32_t refcount;
+    bool node_pinned;
+    bool mount_pinned;
+    struct vfs_mount *mount;
     void *private_data;
     /* One-entry pushback for directory streams: getdents64() must be able to
        return 0 without losing the record it just read. Backends advance their
@@ -129,7 +134,8 @@ typedef struct vfs_file {
 } vfs_file_t;
 
 typedef struct vfs_mount {
-    char drive_letter;
+    /* Canonical POSIX mountpoint; storage backends never see drive letters. */
+    char path[256];
     vfs_node_t *root;
     void *fs_data;
     char device[32];
@@ -137,6 +143,7 @@ typedef struct vfs_mount {
     uint64_t start_lba;
     bool dead;
     bool read_only;
+    uint32_t open_refs;
     int (*unmount)(struct vfs_mount *mnt);
 } vfs_mount_t;
 
@@ -156,16 +163,20 @@ typedef struct {
 
 void vfs_init(void);
 int vfs_register_fs(vfs_fs_type_t *fs);
-int vfs_mount_fs(const char *fs_name, const char *device, char drive_letter, void *data);
-int vfs_umount_fs(char drive_letter);
-char vfs_alloc_drive_letter(void);
-bool vfs_drive_mounted(char drive_letter);
-vfs_mount_t *vfs_get_mount(char drive_letter);
-int vfs_bind_mountpoint(const char *path, char letter);
-void vfs_unbind_mountpoint(char letter);
-char vfs_mountpoint_lookup(const char *normalized_path, uint32_t *prefix_len);
-const char *vfs_mountpoint_path(char letter);
-void vfs_set_boot_drive(char drive_letter);
+int vfs_mount_fs_at(const char *fs_name, const char *device,
+                    const char *target, void *data);
+int vfs_umount_at(const char *target);
+vfs_mount_t *vfs_get_mount_at(const char *target);
+bool vfs_root_mounted(void);
+bool vfs_device_partition_mounted(const char *device, uint64_t start_lba);
+int vfs_umount_device(const char *device);
+uint32_t vfs_mount_count(void);
+int vfs_mount_snapshot(uint32_t index, char *target, uint32_t target_cap,
+                       char *device, uint32_t device_cap,
+                       char *fs_name, uint32_t fs_cap, uint64_t *start_lba);
+/* Add another POSIX mountpoint exposing a root-relative subtree of a mount. */
+int vfs_bind_mountpoint_at(const char *path, vfs_mount_t *mount,
+                           const char *source_path);
 
 char *normalize_path(const char *path);
 vfs_node_t *vfs_resolve_path(const char *path);

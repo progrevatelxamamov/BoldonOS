@@ -155,9 +155,18 @@ void kstart(bootloader_t blinfo) {
     mount_all_partitions();
     console_print_string("[BOOT] filesystems mounted\n");
 
+    (void)vfs_mkdir("/dev", 0755);
+    (void)vfs_mkdir("/proc", 0755);
+    (void)vfs_mkdir("/sys", 0755);
     devfs_vfs_init();
-    vfs_mount_fs("devfs", NULL, 'D', NULL);
-    console_print_string("[BOOT] devfs ready\n");
+    if (vfs_mount_fs_at("devfs", NULL, "/dev", NULL) == 0) {
+        vfs_mount_t *dev_mount = vfs_get_mount_at("/dev");
+        if (dev_mount) {
+            (void)vfs_bind_mountpoint_at("/proc", dev_mount, "proc");
+            (void)vfs_bind_mountpoint_at("/sys", dev_mount, "sys");
+        }
+    }
+    console_print_string("[BOOT] devfs mounted in the POSIX namespace\n");
     extern void fbdev_init(void);
     extern void evdev_init(void);
     extern void pty_register_devfs(void);

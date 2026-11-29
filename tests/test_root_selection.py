@@ -18,12 +18,11 @@ prefix = r'''
 #include <string.h>
 struct partition { uint64_t start_lba, sector_count; char label[37]; uint32_t volume_id; };
 struct partition_table { const char *block_device_name; uint32_t count; struct partition parts[4]; };
-typedef struct { char device[32], fs_name[16]; uint64_t start_lba; bool dead; } vfs_mount_t;
+typedef struct { char path[256], device[32], fs_name[16]; uint64_t start_lba; bool dead; } vfs_mount_t;
 static struct partition_table *part_tables[4];
 static uint64_t part_tables_count;
-static vfs_mount_t mounts[26];
-static bool mounted[26];
-static unsigned root_mounts;
+static vfs_mount_t mounts[32];
+static unsigned mount_count, root_mounts;
 static bool fail_root_once;
 static uint8_t page[4096];
 static struct { uint64_t offset; } hhdm;
@@ -54,18 +53,28 @@ static const char *partitions_detect_fs(const char *dev, uint64_t lba) {
     if (strcmp(dev, "usb0") == 0 && lba == 8192) return "ext4";
     return NULL;
 }
-static vfs_mount_t *vfs_get_mount(char c) { return mounted[c - 'A'] ? &mounts[c - 'A'] : NULL; }
-static int vfs_mount_fs(const char *fs, const char *dev, char c, void *data) {
-    if (c == 'C' && fail_root_once) { fail_root_once = false; return -5; }
-    assert(!mounted[c - 'A']);
-    vfs_mount_t *m = &mounts[c - 'A'];
-    mounted[c - 'A'] = true;
-    strcpy(m->device, dev); strcpy(m->fs_name, fs); m->start_lba = (uintptr_t)data;
-    if (c == 'C') root_mounts++;
+static vfs_mount_t *vfs_get_mount_at(const char *path) {
+    for (unsigned i = 0; i < mount_count; i++)
+        if (!strcmp(mounts[i].path, path)) return &mounts[i];
+    return NULL;
+}
+static bool vfs_root_mounted(void) { return vfs_get_mount_at("/") != NULL; }
+static bool vfs_device_partition_mounted(const char *dev, uint64_t lba) {
+    for (unsigned i = 0; i < mount_count; i++)
+        if (!strcmp(mounts[i].device, dev) && mounts[i].start_lba == lba) return true;
+    return false;
+}
+static int vfs_mkdir(const char *path, uint32_t mode) { (void)path; (void)mode; return 0; }
+static int vfs_mount_fs_at(const char *fs, const char *dev, const char *path, void *data) {
+    if (!strcmp(path, "/") && fail_root_once) { fail_root_once = false; return -5; }
+    assert(!vfs_get_mount_at(path));
+    vfs_mount_t *m = &mounts[mount_count++];
+    strcpy(m->path, path); strcpy(m->device, dev); strcpy(m->fs_name, fs);
+    m->start_lba = (uintptr_t)data;
+    if (!strcmp(path, "/")) root_mounts++;
     return 0;
 }
-static void vfs_set_boot_drive(char c) { assert(c == 'C'); }
-static void vfs_init(void) { memset(mounted, 0, sizeof(mounted)); root_mounts = 0; }
+static void vfs_init(void) { memset(mounts, 0, sizeof(mounts)); mount_count = 0; root_mounts = 0; }
 static void fat32_vfs_init(void) {}
 static void ext4_vfs_init(void) {}
 '''
@@ -82,26 +91,27 @@ int main(void) {
     assert(partition_is_root(&usb.parts[0], "ext4"));
     part_tables[0] = &nvme; part_tables_count = 1;
     mount_all_partitions();
-    assert(!vfs_get_mount('C') && root_mounts == 0);
-    assert(vfs_get_mount('E') && !strcmp(vfs_get_mount('E')->device, "nvme0"));
-    assert(partitions_try_mount_root(NULL) != 0 && !vfs_get_mount('C'));
+    assert(!vfs_root_mounted() && root_mounts == 0);
+    assert(vfs_get_mount_at("/mnt/volumes/nvme0-2048") &&
+           !strcmp(vfs_get_mount_at("/mnt/volumes/nvme0-2048")->device, "nvme0"));
+    assert(partitions_try_mount_root(NULL) != 0 && !vfs_root_mounted());
     part_tables[1] = &usb; part_tables_count = 2;
     assert(partitions_try_mount_root("usb0") == 0);
-    assert(root_mounts == 1 && !strcmp(vfs_get_mount('C')->device, "usb0"));
-    assert(vfs_get_mount('C')->start_lba == 8192);
+    assert(root_mounts == 1 && !strcmp(vfs_get_mount_at("/")->device, "usb0"));
+    assert(vfs_get_mount_at("/")->start_lba == 8192);
     // Root already set: later NVMe scans must never replace it.
     assert(partitions_try_mount_root("nvme0") == 0 && root_mounts == 1);
     vfs_init(); // Both disks present at early boot: still select USB root.
     mount_all_partitions();
-    assert(root_mounts == 1 && !strcmp(vfs_get_mount('C')->device, "usb0"));
+    assert(root_mounts == 1 && !strcmp(vfs_get_mount_at("/")->device, "usb0"));
     // A transient early mount error must not claim USB root as secondary.
     vfs_init(); fail_root_once = true;
     mount_all_partitions();
-    assert(!vfs_get_mount('C') && root_mounts == 0);
-    for (char c = 'E'; c <= 'Z'; c++)
-        assert(!vfs_get_mount(c) || strcmp(vfs_get_mount(c)->device, "usb0") != 0);
+    assert(!vfs_root_mounted() && root_mounts == 0);
+    for (unsigned i = 0; i < mount_count; i++)
+        assert(strcmp(mounts[i].device, "usb0") != 0);
     assert(partitions_try_mount_root("usb0") == 0);
-    assert(root_mounts == 1 && !strcmp(vfs_get_mount('C')->device, "usb0"));
+    assert(root_mounts == 1 && !strcmp(vfs_get_mount_at("/")->device, "usb0"));
     return 0;
 }
 '''
@@ -111,4 +121,4 @@ with tempfile.TemporaryDirectory() as directory:
     src.write_text(prefix + selector + early + late + suffix)
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', str(src), '-o', str(binpath)], check=True)
     subprocess.run([str(binpath)], check=True)
-print('Early and hotplug C: selection rejects NVMe FAT32/other ext4; accepts USB BOLDON_ROOT')
+print('Early and hotplug root selection rejects NVMe FAT32/other ext4; accepts USB BOLDON_ROOT')

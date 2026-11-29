@@ -41,7 +41,7 @@ typedef struct {
     uint16_t vid;
     uint16_t pid;
     const char *name;
-    const char *fw_path;     /* например "C:/firmware/rtl8192eufw.bin" */
+    const char *fw_path;     /* POSIX firmware path, e.g. /lib/firmware/... */
     const wifi_ops_t *ops;
 } wifi_driver_info_t;
 

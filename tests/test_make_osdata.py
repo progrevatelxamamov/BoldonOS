@@ -69,6 +69,7 @@ try:
     assert body.startswith('#!/bin/sh'), body
     assert 'exec /bin/sh' in body, body
     assert init.stat().st_mode & 0o111, 'init.sh is not executable'
+    assert (out / 'mnt' / 'volumes').is_dir(), 'POSIX secondary-volume mountpoint is missing'
 
     # The staged tree must satisfy the check the image builder applies.
     sys.path.insert(0, str(ROOT / 'scripts'))

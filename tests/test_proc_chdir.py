@@ -26,8 +26,8 @@ int main(void) {
     assert(strcmp(current.cwd, "/proc/mounts") == 0);
     assert(sys_chdir_impl((uint64_t)"/dev") == 0);
     assert(strcmp(current.cwd, "/dev") == 0);
-    assert(sys_chdir_impl((uint64_t)"C:/etc") == 0);
-    assert(strcmp(current.cwd, "C:/etc") == 0);
+    assert(sys_chdir_impl((uint64_t)"/etc") == 0);
+    assert(strcmp(current.cwd, "/etc") == 0);
     return 0;
 }
 '''

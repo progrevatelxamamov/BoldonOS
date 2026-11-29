@@ -19,11 +19,11 @@ static void init_exec_failure(const char *attempt, int error) {
 
 static void init_no_root_hint(void) {
     console_print_string("\n============================================================\n");
-    console_print_string("[INIT] root filesystem C: is still not mounted\n");
+    console_print_string("[INIT] root filesystem / is still not mounted\n");
     console_print_string("[INIT] block devices: ");
     console_print_num(partitions_block_device_count());
     console_print_string("\n");
-    console_print_string("[INIT] expected ext4 BOLDON_ROOT on C: with /bin/sh and /etc/init.sh\n");
+    console_print_string("[INIT] expected ext4 BOLDON_ROOT with /bin/sh and /etc/init.sh\n");
     console_print_string("[INIT] check main.img is written to USB, osdata/ is not empty,\n");
     console_print_string("[INIT] and the kernel was rebuilt (make check-image)\n");
     console_print_string("[INIT] waiting for a disk, hotplug will retry automatically\n");
@@ -150,23 +150,19 @@ void launch_init_process(void) {
         NULL
     };
 
-    /* The root is mounted asynchronously (hotplug thread) when the boot disk
-       is a USB mass-storage device, as is normal for the real hardware this
-       kernel targets. Waiting for the mount point alone is not enough: C:
-       starts resolving before the ext4 mount is fully usable, so execve ran
-       against a half-initialised filesystem (observed: errno=EPIPE, then
-       ENOENT from the fallback, and no shell at all). Wait for /bin/sh itself
-       to resolve, which is the thing we are about to execute. */
+    /* The root is mounted asynchronously by the hotplug thread when the boot
+       device is USB storage. Wait for the POSIX root mount and then for /bin/sh
+       itself before execve, avoiding use of a half-initialised filesystem. */
     bool hinted = false;
     for (;;) {
-        if (!vfs_get_mount('C')) {
+        if (!vfs_root_mounted()) {
             if (!hinted) {
                 init_no_root_hint();
                 hinted = true;
             }
         } else {
             vfs_stat_t sh_st;
-            if (vfs_stat("C:/bin/sh", &sh_st) == 0) break;
+            if (vfs_stat("/bin/sh", &sh_st) == 0) break;
         }
         schedule_yield();
     }
@@ -174,10 +170,10 @@ void launch_init_process(void) {
     /* Keep the real root layout usable for programs that inspect /proc,
        while /proc/partitions and /proc/mounts are served by devfs. */
     vfs_stat_t st;
-    if (vfs_stat("C:/proc", &st) != 0) {
-        int rc = vfs_mkdir("C:/proc", 0755);
+    if (vfs_stat("/proc", &st) != 0) {
+        int rc = vfs_mkdir("/proc", 0755);
         if (rc != 0 && rc != -EEXIST) {
-            console_print_string("[INIT] cannot create C:/proc, error=");
+            console_print_string("[INIT] cannot prepare /proc, error=");
             console_print_num((uint64_t)(-rc));
             console_print_string("\n");
         }
@@ -194,7 +190,7 @@ void launch_init_process(void) {
     int fallback_error = errno;
     init_exec_failure("fallback", fallback_error);
 
-    console_print_string("[INIT] Failed to start shell; C: may be the wrong partition,\n");
+    console_print_string("[INIT] Failed to start shell; root mount may be incorrect,\n");
     console_print_string("[INIT] /bin/sh or its ELF interpreter may be missing or invalid.\n");
     while (1) {
         schedule_yield();
