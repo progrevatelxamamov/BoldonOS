@@ -196,19 +196,57 @@ bool is_ext4_sector(const uint8_t *sb_buf) {
 }
 
 static void get_lwext4_path(vfs_node_t *node, char *buf, size_t max_len) {
-    if (!node || node->name[0] == '\0') {
-        strncpy(buf, "/", max_len);
-        return;
+    if (!buf || max_len == 0) return;
+    buf[0] = 0;
+    if (!node) return;
+    boldon_ext4_bdev_t *dev = node->mount ? node->mount->fs_data : NULL;
+    const char *relative = node->name;
+    if (!relative[0] || strcmp(relative, "/") == 0) relative = "";
+    while (*relative == '/') relative++;
+
+    const char *mount_path = dev && dev->mount_path[0] ? dev->mount_path : "/";
+    size_t mount_len = strlen(mount_path);
+    size_t relative_len = strlen(relative);
+    if (mount_len + relative_len >= max_len) return;
+    memcpy(buf, mount_path, mount_len);
+    memcpy(buf + mount_len, relative, relative_len + 1);
+}
+
+static int ext4_join_path(const char *parent, const char *name,
+                          char *out, size_t out_cap) {
+    if (!parent || !name || !out || !out_cap) return -EINVAL;
+    size_t parent_len = strlen(parent);
+    while (parent_len > 1 && parent[parent_len - 1] == '/') parent_len--;
+    bool root = parent_len == 1 && parent[0] == '/';
+    int n;
+    if (root) n = snprintf(out, out_cap, "/%s", name);
+    else n = snprintf(out, out_cap, "%.*s/%s", (int)parent_len, parent, name);
+    if (n < 0 || (size_t)n >= out_cap) return -ENAMETOOLONG;
+    return 0;
+}
+
+static int ext4_store_relative_path(vfs_mount_t *mount, const char *path,
+                                    char *out, size_t out_cap) {
+    if (!path || !out || !out_cap) return -EINVAL;
+    out[0] = 0;
+
+    const char *mount_path = "/";
+    if (mount && mount->fs_data) {
+        boldon_ext4_bdev_t *dev = (boldon_ext4_bdev_t *)mount->fs_data;
+        if (dev->mount_path[0]) mount_path = dev->mount_path;
     }
-    const char *p = node->name;
-    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') {
-        p += 2;
-    }
-    if (p[0] == '\0') {
-        strncpy(buf, "/", max_len);
-    } else {
-        strncpy(buf, p, max_len);
-    }
+    size_t prefix_len = strlen(mount_path);
+    if (strncmp(path, mount_path, prefix_len) != 0) return -EINVAL;
+
+    const char *relative = path + prefix_len;
+    while (*relative == '/') relative++;
+    if (!*relative) return 0;
+
+    size_t relative_len = strlen(relative);
+    if (relative_len + 2 > out_cap) return -ENAMETOOLONG;
+    out[0] = '/';
+    memcpy(out + 1, relative, relative_len + 1);
+    return 0;
 }
 
 static ext4_vfs_handle_t *ext4_ensure_handle(vfs_file_t *file) {
@@ -275,7 +313,9 @@ static int ext4_vfs_op_write(vfs_file_t *file, const void *buf, uint64_t count) 
     int r = ext4_fwrite(&h->file, buf, count, &bytes_written);
     if (r != EOK) return -1;
 
-    r = ext4_cache_flush("/");
+    char path[512];
+    get_lwext4_path(file->node, path, sizeof(path));
+    r = ext4_cache_flush(path);
     if (r != EOK) return -1;
 
     file->offset = ext4_ftell(&h->file);
@@ -342,19 +382,12 @@ static vfs_node_t *ext4_vfs_op_lookup(vfs_node_t *dir, const char *name) {
     get_lwext4_path(dir, parent_path, sizeof(parent_path));
 
     char target_path[512];
-    if (strcmp(parent_path, "/") == 0) {
-        snprintf(target_path, sizeof(target_path), "/%s", name);
-    } else {
-        snprintf(target_path, sizeof(target_path), "%s/%s", parent_path, name);
-    }
+    if (ext4_join_path(parent_path, name, target_path, sizeof(target_path)) != 0)
+        return NULL;
 
     uint32_t mode = 0;
     const char *p_path = target_path;
     int r = ext4_mode_get(p_path, &mode);
-    if (r != EOK && p_path[0] == '/') {
-        p_path = target_path + 1;
-        r = ext4_mode_get(p_path, &mode);
-    }
 
     if (r != EOK) return NULL;
 
@@ -369,7 +402,11 @@ static vfs_node_t *ext4_vfs_op_lookup(vfs_node_t *dir, const char *name) {
     if (!node) return NULL;
     memset(node, 0, sizeof(vfs_node_t));
 
-    strncpy(node->name, target_path, 255);
+    if (ext4_store_relative_path(dir->mount, target_path,
+                                 node->name, sizeof(node->name)) != 0) {
+        malloc_free(node);
+        return NULL;
+    }
     node->inode_num = ino;
     node->size = size;
     node->mode = mode;
@@ -416,7 +453,7 @@ static int ext4_vfs_op_truncate(vfs_node_t *node, uint64_t length) {
     ext4_fclose(&f);
 
     node->size = length;
-    ext4_cache_flush("/");
+    ext4_cache_flush(path);
     return 0;
 }
 
@@ -461,10 +498,8 @@ static int ext4_vfs_op_create(vfs_node_t *dir, const char *name, uint16_t mode, 
     get_lwext4_path(dir, parent_path, sizeof(parent_path));
 
     char target_path[512];
-    if (strcmp(parent_path, "/") == 0)
-        snprintf(target_path, sizeof(target_path), "/%s", name);
-    else
-        snprintf(target_path, sizeof(target_path), "%s/%s", parent_path, name);
+    if (ext4_join_path(parent_path, name, target_path, sizeof(target_path)) != 0)
+        return -ENAMETOOLONG;
 
     ext4_file f;
     trace_xorg_ext4_create("bind.ext4.fopen", 0, target_path);
@@ -490,7 +525,11 @@ static int ext4_vfs_op_create(vfs_node_t *dir, const char *name, uint16_t mode, 
     if (!node) return -1;
     memset(node, 0, sizeof(vfs_node_t));
 
-    strncpy(node->name, target_path, 255);
+    if (ext4_store_relative_path(dir->mount, target_path,
+                                 node->name, sizeof(node->name)) != 0) {
+        malloc_free(node);
+        return -ENAMETOOLONG;
+    }
     node->inode_num = ino;
     node->size = 0;
     node->mode = mode;
@@ -513,10 +552,8 @@ static int ext4_vfs_op_mkdir(vfs_node_t *dir, const char *name, uint16_t mode) {
     get_lwext4_path(dir, parent_path, sizeof(parent_path));
 
     char target_path[512];
-    if (strcmp(parent_path, "/") == 0)
-        snprintf(target_path, sizeof(target_path), "/%s", name);
-    else
-        snprintf(target_path, sizeof(target_path), "%s/%s", parent_path, name);
+    if (ext4_join_path(parent_path, name, target_path, sizeof(target_path)) != 0)
+        return -ENAMETOOLONG;
 
     int r = ext4_dir_mk(target_path);
     if (r != EOK) return -1;
@@ -532,10 +569,8 @@ static int ext4_vfs_op_unlink(vfs_node_t *dir, const char *name) {
     get_lwext4_path(dir, parent_path, sizeof(parent_path));
 
     char target_path[512];
-    if (strcmp(parent_path, "/") == 0)
-        snprintf(target_path, sizeof(target_path), "/%s", name);
-    else
-        snprintf(target_path, sizeof(target_path), "%s/%s", parent_path, name);
+    if (ext4_join_path(parent_path, name, target_path, sizeof(target_path)) != 0)
+        return -ENAMETOOLONG;
 
     int r = ext4_fremove(target_path);
     return (r == EOK) ? 0 : -1;
@@ -548,10 +583,8 @@ static int ext4_vfs_op_rmdir(vfs_node_t *dir, const char *name) {
     get_lwext4_path(dir, parent_path, sizeof(parent_path));
 
     char target_path[512];
-    if (strcmp(parent_path, "/") == 0)
-        snprintf(target_path, sizeof(target_path), "/%s", name);
-    else
-        snprintf(target_path, sizeof(target_path), "%s/%s", parent_path, name);
+    if (ext4_join_path(parent_path, name, target_path, sizeof(target_path)) != 0)
+        return -ENAMETOOLONG;
 
     int r = ext4_dir_rm(target_path);
     return (r == EOK) ? 0 : -1;
@@ -564,10 +597,8 @@ static int ext4_vfs_op_symlink(vfs_node_t *dir, const char *name, const char *ta
     get_lwext4_path(dir, parent_path, sizeof(parent_path));
 
     char link_path[512];
-    if (strcmp(parent_path, "/") == 0)
-        snprintf(link_path, sizeof(link_path), "/%s", name);
-    else
-        snprintf(link_path, sizeof(link_path), "%s/%s", parent_path, name);
+    if (ext4_join_path(parent_path, name, link_path, sizeof(link_path)) != 0)
+        return -ENAMETOOLONG;
 
     int r = ext4_fsymlink(target, link_path);
     return (r == EOK) ? 0 : -1;
@@ -583,10 +614,8 @@ static int ext4_vfs_op_link(vfs_node_t *dir, vfs_node_t *old_node, const char *n
     get_lwext4_path(dir, parent_path, sizeof(parent_path));
 
     char new_path[512];
-    if (strcmp(parent_path, "/") == 0)
-        snprintf(new_path, sizeof(new_path), "/%s", name);
-    else
-        snprintf(new_path, sizeof(new_path), "%s/%s", parent_path, name);
+    if (ext4_join_path(parent_path, name, new_path, sizeof(new_path)) != 0)
+        return -ENAMETOOLONG;
 
     int r = ext4_flink(old_path, new_path);
     return (r == EOK) ? 0 : -1;
@@ -597,11 +626,8 @@ static int ext4_vfs_op_rename(vfs_node_t *old_dir, const char *old_name,
     char from_parent[512], to_parent[512], from[512], to[512];
     get_lwext4_path(old_dir, from_parent, sizeof(from_parent));
     get_lwext4_path(new_dir, to_parent, sizeof(to_parent));
-    int a = snprintf(from, sizeof(from), "%s%s%s", from_parent,
-                     strcmp(from_parent, "/") == 0 ? "" : "/", old_name);
-    int b = snprintf(to, sizeof(to), "%s%s%s", to_parent,
-                     strcmp(to_parent, "/") == 0 ? "" : "/", new_name);
-    if (a < 0 || b < 0 || a >= (int)sizeof(from) || b >= (int)sizeof(to))
+    if (ext4_join_path(from_parent, old_name, from, sizeof(from)) != 0 ||
+        ext4_join_path(to_parent, new_name, to, sizeof(to)) != 0)
         return -ENAMETOOLONG;
     int r = ext4_frename(from, to);
     return r == EOK ? 0 : -r;
@@ -766,7 +792,7 @@ vfs_mount_t *ext4_vfs_mount(const char *device, void *data) {
     dev->bd.part_size = blocks_count * 512;
 
     snprintf(dev->mp_name, sizeof(dev->mp_name), "ext4_%d", slot + 1);
-    snprintf(dev->mount_path, sizeof(dev->mount_path), "/");
+    snprintf(dev->mount_path, sizeof(dev->mount_path), "/.vfs_ext4_%d/", slot + 1);
 
     int r = ext4_device_register(&dev->bd, dev->mp_name);
     if (r != EOK) {
@@ -809,8 +835,8 @@ vfs_mount_t *ext4_vfs_mount(const char *device, void *data) {
     root->type = VFS_TYPE_DIR;
     /* Path traversal checks search permission on the mount root before
        looking up its first component. Populate its on-disk credentials. */
-    if (ext4_mode_get("/", &root->mode) != EOK ||
-        ext4_owner_get("/", &root->uid, &root->gid) != EOK) {
+    if (ext4_mode_get(dev->mount_path, &root->mode) != EOK ||
+        ext4_owner_get(dev->mount_path, &root->uid, &root->gid) != EOK) {
         malloc_free(root);
         malloc_free(mnt);
         return NULL;
