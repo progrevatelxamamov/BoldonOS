@@ -33,6 +33,7 @@ code = r'''
 #include <errno.h>
 #include <assert.h>
 #define VFS_MAX_FD 8
+#define GETDENTS64_MAX_SCAN 4096
 
 typedef enum { VFS_TYPE_UNKNOWN, VFS_TYPE_FILE, VFS_TYPE_DIR, VFS_TYPE_SYMLINK,
                VFS_TYPE_BLOCK_DEV, VFS_TYPE_CHAR_DEV, VFS_TYPE_FIFO,
@@ -83,7 +84,9 @@ static bool user_range_ok(uint64_t p, uint64_t n) {
 
 /* A four-entry directory: "..", ".", "busybox", "sh" (all 24-byte records). */
 static const char *names[] = { "..", ".", "busybox", "sh" };
+static bool empty_forever;
 static int backend_readdir(vfs_file_t *file, vfs_dirent_t *dent) {
+    if (empty_forever) return 0;           /* broken backend: no cursor progress */
     if (file->offset >= 4) return -1;      /* end of directory */
     uint64_t i = file->offset;
     strcpy(dent->name, names[i]);
@@ -142,6 +145,13 @@ int main(void) {
     assert((int64_t)sys_getdents64_impl(9, (uint64_t)buf, 64) == -EBADF);
     assert((int64_t)sys_getdents64_impl(2, (uint64_t)buf, 0) == -EINVAL);
     assert((int64_t)sys_getdents64_impl(2, 0, 64) == -EINVAL);
+
+    /* A backend that repeatedly reports an empty entry without advancing
+       must fail boundedly, rather than pinning the caller in kernel mode. */
+    static vfs_file_t broken_dir = { .node = &dirnode };
+    table.fds[4] = &broken_dir;
+    empty_forever = true;
+    assert((int64_t)sys_getdents64_impl(4, (uint64_t)buf, sizeof(buf)) == -EIO);
 }
 '''
 

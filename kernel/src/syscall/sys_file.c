@@ -1045,6 +1045,11 @@ static uint8_t linux_dtype(vfs_node_type_t type) {
     }
 }
 
+/* A broken filesystem iterator must not keep a syscall in the kernel forever.
+   A successful readdir() normally advances its cursor, but a corrupt directory
+   or buggy backend can repeatedly return an unusable (empty-name) entry. */
+#define GETDENTS64_MAX_SCAN 4096
+
 uint64_t sys_getdents64_impl(uint64_t fd_raw, uint64_t dirp_raw, uint64_t count_raw) {
     int fd = (int)fd_raw;
     uint8_t *buf = (uint8_t *)dirp_raw;
@@ -1060,15 +1065,17 @@ uint64_t sys_getdents64_impl(uint64_t fd_raw, uint64_t dirp_raw, uint64_t count_
     if (!file->node || file->node->type != VFS_TYPE_DIR) return (uint64_t)-ENOTDIR;
 
     size_t total_bytes = 0;
+    size_t scanned = 0;
 
-    for (;;) {
+    while (scanned < GETDENTS64_MAX_SCAN) {
         vfs_dirent_t dent;
         memset(&dent, 0, sizeof(dent));
 
-        /* readdir advances file->offset; a short buffer must simply stop
-           writing while leaving the offset on the next unconsumed entry. */
+        /* readdir advances the backend cursor; a short buffer must stop
+           writing while leaving the next unconsumed entry available. */
         int res = vfs_readdir(file, &dent);
         if (res < 0) break;
+        scanned++;
 
         size_t name_len = strlen(dent.name);
         if (name_len == 0) continue;
@@ -1098,6 +1105,10 @@ uint64_t sys_getdents64_impl(uint64_t fd_raw, uint64_t dirp_raw, uint64_t count_
         total_bytes += reclen;
     }
 
+    /* A malformed iterator that never reaches EOF or produces usable entries
+       must not trap userspace in an endless sequence of empty getdents calls. */
+    if (scanned == GETDENTS64_MAX_SCAN && total_bytes == 0)
+        return (uint64_t)-EIO;
     return (uint64_t)total_bytes;
 }
 
